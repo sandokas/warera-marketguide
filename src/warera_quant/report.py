@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -1915,6 +1916,106 @@ def _we24_html(index: dict | None, chart_path: str | Path | None, output_dir: Pa
             + '</section>')
 
 
+_EQUIPMENT_PRICING_SALES_CSV = "equipment_pricing_sales_7d.csv"
+
+
+def _equipment_pricing_html(report: dict) -> str:
+    def quote_label(label, quote):
+        if quote["price"] is None:
+            return f"{label} unavailable"
+        observed = _display_report_timestamp(quote["observed_at"]) or "time unavailable"
+        elapsed = quote["age_seconds"]
+        age = f", {elapsed / 60:.1f} min old at report cutoff" if elapsed is not None else ""
+        return f'{label} {quote["price"]:.3f} ({observed}{age})'
+
+    def price_cell(value, *, signed=False, reference_only=False):
+        if value is None:
+            return '<td class="number">N/A</td>'
+        text = f"{value:+.3f}" if signed and value else f"{value:.3f}"
+        tone = ""
+        if signed:
+            tone = "signed-positive" if value > 0 else "signed-negative" if value < 0 else "signed-neutral"
+        return f'<td class="number {tone}">{text}{"*" if reference_only else ""}</td>'
+
+    price_headers = ("Sales", "7D median sale", "Dismantle value", "Random craft cost",
+               "Gain from dismantling", "Vs. random craft")
+    quotes = report["quotes"]
+    quote_text = " · ".join((
+        quote_label("Scraps bid", quotes["scraps_bid"]),
+        quote_label("Scraps ask", quotes["scraps_ask"]),
+        quote_label("Steel ask", quotes["steel_ask"]),
+    ))
+    start, end = report["window_start"], report["window_end"]
+    window = f"{start.isoformat()} to {end.isoformat()}" if start and end else "unavailable"
+    blocks = [
+        '<section class="equipment-pricing"><h2>Equipment pricing</h2>',
+        f'<p class="muted">Completed sales at full condition. Seven-day window {escape(window)}.</p>',
+        f'<p class="muted">{escape(quote_text)}.</p>',
+        '<p class="muted">Coins before fees. Craft Random produces a random slot of the same rarity. '
+        'Positive dismantle gain means scrapping pays more than the median sale. '
+        'A positive random craft difference means the median sale exceeds the craft cost. '
+        '* Top-of-book reference price where the required quantity exceeds visible top-price depth '
+        'or depth could not be verified.</p>',
+        f'<p><a href="{_EQUIPMENT_PRICING_SALES_CSV}">Download the completed sales used in these tables</a></p>',
+    ]
+    for item in report["rarities"]:
+        item_code = item["item_code"]
+        title = f'{item["rarity"].title()} {item["slot"].lower()}'
+        item_rows = [row for row in report["rows"] if row["item_code"] == item_code]
+        stat_codes = sorted({stat for row in item_rows for stat in row["stats"]})
+        stat_headers = [re.sub(r"(?<=[a-z])(?=[A-Z])", " ", stat).capitalize() for stat in stat_codes]
+        headers = (*(stat_headers or ["Stats"]), *price_headers)
+        headings = "".join(f'<th scope="col" class="number">{escape(label)}</th>' for label in headers)
+        rows = []
+        for row in item_rows:
+            dismantle_ref = row["dismantle_reference_only"]
+            craft_ref = row["fabrication_reference_only"]
+            cells = [
+                *(f'<td class="number">{format(row["stats"][stat], "f") if stat in row["stats"] else "—"}</td>'
+                  for stat in stat_codes),
+                f'<td class="number">{row["sales"]:,}</td>',
+                price_cell(row["median_sale"]),
+                price_cell(row["dismantle_value"], reference_only=dismantle_ref),
+                price_cell(row["random_fabrication_cost"], reference_only=craft_ref),
+                price_cell(row["dismantle_gain"], signed=True, reference_only=dismantle_ref),
+                price_cell(row["vs_random_fabrication"], signed=True, reference_only=craft_ref),
+            ]
+            rows.append("<tr>" + "".join(cells) + "</tr>")
+        blocks.append(
+            f'<h3>{escape(title)} <code>{escape(item_code)}</code></h3>'
+            f'<p class="muted">Dismantle for {item["scraps_recovered"]:,} scraps. '
+            f'Random fabrication uses {item["random_craft_scraps"]:,} scraps '
+            f'and {item["random_craft_steel"]:,} steel.</p>'
+        )
+        rows_per_table = 30
+        for start in range(0, max(1, len(rows)), rows_per_table):
+            part = f"-{start // rows_per_table + 1}" if len(rows) > rows_per_table else ""
+            body = "".join(rows[start:start + rows_per_table])
+            if not body:
+                body = f'<tr><td colspan="{len(headers)}">No qualifying sales in this window.</td></tr>'
+            blocks.append(
+                '<div class="table-wrap"><table class="report-table" '
+                f'data-table-id="equipment-pricing-{escape(item_code, quote=True)}{part}" '
+                f'aria-label="{escape(title)} pricing"><thead><tr>{headings}</tr></thead>'
+                f'<tbody>{body}</tbody></table></div>'
+            )
+    blocks.append("</section>")
+    return "\n".join(blocks)
+
+
+def _write_equipment_pricing_sales(output_dir: Path, sales: Sequence[dict]) -> Path:
+    path = output_dir / _EQUIPMENT_PRICING_SALES_CSV
+    stat_codes = sorted({stat for sale in sales for stat in sale["stats"]})
+    fields = ("id", "created_at", "item_code", "rarity", "state", "max_state", "price")
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow((*fields, *(_spreadsheet_value(stat) for stat in stat_codes)))
+        for sale in sales:
+            writer.writerow([*(_spreadsheet_value(sale[field]) for field in fields),
+                             *(sale["stats"].get(stat) for stat in stat_codes)])
+    return path
+
+
 def generate_html_report(
     df: pd.DataFrame,
     *,
@@ -1930,6 +2031,7 @@ def generate_html_report(
     we24: dict | None = None,
     we24_chart_path: str | Path | None = None,
     participant_report: dict | None = None,
+    equipment_pricing: dict | None = None,
     as_of: datetime | None = None,
     context=None,
     inflation_results: Sequence["InflationIndexResult"] | None = None,
@@ -1984,6 +2086,8 @@ def generate_html_report(
     blocks.append(_forecast_backtest_html(df))
     blocks.append(_activity_html(df, display_count))
     blocks.append(_participant_html(participant_report, verbose=verbose))
+    if equipment_pricing is not None:
+        blocks.append(_equipment_pricing_html(equipment_pricing))
 
     note_rows = df.head(display_count).copy()
     if not note_rows.empty:
@@ -2055,7 +2159,7 @@ def generate_html_report(
     import re
     def annotate_table(match):
         table = match.group(0)
-        if 'data-report-table="current-order-book"' in table or 'data-report-table="activity-comparison"' in table or 'data-table-id="participants-' in table or '<tfoot>' in table or ('col-signal' in table and 'col-price-state' in table):
+        if 'data-report-table="current-order-book"' in table or 'data-report-table="activity-comparison"' in table or 'data-table-id="participants-' in table or 'data-table-id="equipment-pricing-' in table or '<tfoot>' in table or ('col-signal' in table and 'col-price-state' in table):
             return table
         columns = table.split("</thead>")[0].count("<th ")
         return table.replace("</table>", f'<tfoot><tr><td colspan="{max(columns, 1)}">{escape(table_note)}</td></tr></tfoot></table>')
@@ -2105,6 +2209,7 @@ def write_outputs(
     inflation_results: Sequence["InflationIndexResult"] | None = None,
     inflation_chart_paths: Mapping[str, str | Path] | None = None,
     equipment_details: Iterable[dict] | None = None,
+    equipment_pricing: dict | None = None,
     action_cost_results: Sequence["ActionCostResult"] | None = None,
     verbose: bool = False,
 ) -> tuple[Path, Path]:
@@ -2139,7 +2244,9 @@ def write_outputs(
     trends_csv_path = out / "market_trends.csv"
     scores_csv_path = out / "market_scores.csv"
     html_path = out / "market_report.html"
-    participant_paths = _write_participant_exports(out, participant_report, equipment_details)
+    linked_data_paths = _write_participant_exports(out, participant_report, equipment_details)
+    if equipment_pricing is not None:
+        linked_data_paths.append(_write_equipment_pricing_sales(out, equipment_pricing["sales"]))
     spreadsheet_df = export_df.apply(lambda column: column.map(_spreadsheet_value))
     spreadsheet_df.to_csv(trends_csv_path, index=False)
     spreadsheet_df.to_csv(scores_csv_path, index=False)
@@ -2160,6 +2267,7 @@ def write_outputs(
             data_synced_at=data_synced_at,
             data_sync_status=data_sync_status,
             participant_report=participant_report,
+            equipment_pricing=equipment_pricing,
             as_of=as_of,
             context=context,
             we24=we24,
@@ -2168,9 +2276,9 @@ def write_outputs(
         ), out),
         encoding="utf-8",
     )
-    if participant_paths:
+    if linked_data_paths:
         text = html_path.read_text(encoding="utf-8")
-        links = "".join(f'<link data-report-data href="{path.name}">' for path in participant_paths)
+        links = "".join(f'<link data-report-data href="{path.name}">' for path in linked_data_paths)
         html_path.write_text(text.replace("</head>", links + "</head>"), encoding="utf-8")
     return trends_csv_path, html_path
 
@@ -2280,7 +2388,8 @@ def export_report_assets(
                     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
                     path = destination / folder / f"{kind}-{index + 1:02d}-{slug}.png"
                     if kind == "table" and table_id:
-                        path = destination / "participant_rankings_7d" / f"{table_id}.png"
+                        table_folder = "equipment_pricing_7d" if table_id.startswith("equipment-pricing-") else "participant_rankings_7d"
+                        path = destination / table_folder / f"{table_id}.png"
                     path.parent.mkdir(parents=True, exist_ok=True)
                     if verbose:
                         print(f"[VERBOSE] Capturing screenshot to {path}")
@@ -2759,7 +2868,6 @@ def format_player_summary(report: dict, player: dict) -> str:
 
 def _write_participant_exports(out, report, equipment_details):
     """Flatten domain results; spreadsheet protection only at the output boundary."""
-    import csv
     def flat(value, prefix=''):
         result = {}
         for key, item in value.items():

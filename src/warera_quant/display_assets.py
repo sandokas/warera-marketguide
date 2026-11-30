@@ -65,21 +65,21 @@ def asset_data_uri(asset: dict | None) -> str | None:
         return None
 
 
-def bundled_equipment_display() -> dict[str, dict]:
-    return _bundled_display("equipment.json")
+def bundled_equipment_display(*, include_images: bool = True) -> dict[str, dict]:
+    return _bundled_display("equipment.json", include_images=include_images)
 
 
-def bundled_item_display() -> dict[str, dict]:
-    return _bundled_display("items.json")
+def bundled_item_display(*, include_images: bool = True) -> dict[str, dict]:
+    return _bundled_display("items.json", include_images=include_images)
 
 
-def _bundled_display(filename: str) -> dict[str, dict]:
+def _bundled_display(filename: str, *, include_images: bool = True) -> dict[str, dict]:
     manifest = json.loads((OFFICIAL_ASSETS / filename).read_text())
     result = {}
     for code, metadata in manifest["items"].items():
         row = dict(metadata)
         asset = row.get("asset")
-        if asset:
+        if asset and include_images:
             row["image_src"] = asset_data_uri({**asset, "local_path": str(OFFICIAL_ASSETS / asset["local_path"])})
         row["observed_at"] = manifest["verified_at"]
         result[code] = row

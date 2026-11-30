@@ -10,8 +10,59 @@ import pytest
 from warera_quant import cli
 from warera_quant.market_data import load_entity_activity
 from warera_quant.market_store import MarketStore
-from warera_quant.warera_api import normalize_transaction
+from warera_quant.warera_api import OrderLevel, TopOrders, normalize_transaction
 from test_report_context import C, EPS, ingest
+
+
+def test_optional_equipment_pricing_publishes_benchmarks_and_audit(monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    database = tmp_path / "snapshot.db"
+    sale_at = C - timedelta(hours=1)
+    def sale(sale_id, code, skills, price):
+        return normalize_transaction({
+            "_id": sale_id, "createdAt": sale_at.isoformat(),
+            "transactionType": "itemMarket", "itemCode": code,
+            "money": price, "quantity": 1, "buyerId": "U", "sellerId": "V",
+            "item": {"_id": sale_id, "code": code, "state": 100,
+                     "maxState": 100, "skills": skills},
+        })
+
+    with MarketStore(database) as store:
+        ingest(store, sale("trousers-sale", "pants4", {"armor": 26}, "59.394"),
+               sale("knife-first", "knife", {"attack": 4, "criticalChance": 0}, "1"),
+               sale("knife-second", "knife", {"criticalChance": 1, "attack": 4}, "3"),
+               normalize_transaction({
+            "_id": "bread-sale", "createdAt": sale_at.isoformat(),
+            "transactionType": "trading", "itemCode": "bread",
+            "money": 10, "quantity": 1, "buyerId": "U", "sellerId": "V",
+        }))
+        store.insert_order_book_observations({
+            "scraps": TopOrders([OrderLevel(0.254, 2000)], [OrderLevel(0.255, 2000)]),
+            "steel": TopOrders([], [OrderLevel(1.850, 100)]),
+        }, C)
+
+    for enabled in (False, True):
+        output = tmp_path / ("enabled" if enabled else "disabled")
+        flags = ["warera", "--from-db", "--quiet", "--market-db", str(database),
+                 "--output", str(output), "--output-layout", "direct"]
+        monkeypatch.setattr(sys, "argv", flags + (["--equipment-pricing"] if enabled else []))
+        cli.main()
+        inventory = json.loads((output / "asset_inventory.json").read_text(encoding="utf-8"))
+        paths = {asset["path"] for asset in inventory}
+        audit_path = "equipment_pricing_sales_7d.csv"
+        assert (audit_path in paths) is enabled
+        pricing_tables = [path for path in paths if "equipment-pricing-pants" in path]
+        assert bool(pricing_tables) is enabled
+        if enabled:
+            assert len([path for path in paths if path.startswith("equipment_pricing_7d/")]) == 36
+            assert "equipment_pricing_7d/equipment-pricing-pants4.png" in paths
+            assert "equipment_pricing_7d/equipment-pricing-knife.png" in paths
+            with (output / audit_path).open(encoding="utf-8", newline="") as f:
+                sales = {row["id"]: row for row in csv.DictReader(f)}
+            assert sales["trousers-sale"]["armor"] == "26"
+            assert sales["knife-first"]["criticalChance"] == "0"
+            assert sales["knife-second"]["criticalChance"] == "1"
 
 
 @pytest.mark.parametrize("mode", ["window", "full-fifo"])

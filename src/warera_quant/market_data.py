@@ -5,6 +5,7 @@ import math
 from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from collections.abc import Iterable
 from contextlib import closing
 from typing import Any
@@ -23,6 +24,7 @@ from .metrics import (
     InflationContribution,
     ActionCostComponent,
     calculate_book_sweep,
+    calculate_equipment_pricing,
     calculate_fair_value_guidance,
     calculate_direction_signal,
     calculate_flip_opportunity,
@@ -43,6 +45,7 @@ from .metrics import (
     calculate_short_term_guidance,
     WE24_COMPONENTS,
     WOODEN_CASE_REMOVAL_EPOCH,
+    participant_utc,
 )
 
 
@@ -2095,7 +2098,6 @@ def iter_equipment_sale_details(store: MarketStore, *, as_of: datetime | None = 
     Flatten stats into a companion normalized export in the rendering layer.
     No identity, fee or acquisition evidence is invented by this adapter.
     """
-    from .metrics import participant_utc
     context = context or store.resolve_report_context(as_of)
     as_of = context.analysis_as_of
     if as_of is None:
@@ -2109,3 +2111,121 @@ def iter_equipment_sale_details(store: MarketStore, *, as_of: datetime | None = 
                       net_realized_pnl=None, basis_status="unverified_equipment_lineage",
                       fee_status="unverified", money_basis="source-money")
         yield result
+
+
+# Dismantle yield, Craft Random scrap input, Craft Random steel input.
+# Source: https://warera-toolkit.vercel.app/dismantle_calculator
+_EQUIPMENT_PRICING_RECIPES = {
+    "common": (6, 6, 1),
+    "uncommon": (18, 18, 2),
+    "rare": (54, 54, 4),
+    "epic": (162, 162, 8),
+    "legendary": (486, 486, 16),
+    "mythic": (1460, 1460, 32),
+}
+
+
+def _equipment_decimal(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _equipment_material_quote(book: dict | None, side: str, as_of: datetime | None) -> dict:
+    if book is None or as_of is None:
+        return {"price": None, "quantity": None, "observed_at": None, "age_seconds": None}
+    price = _equipment_decimal(book[f"best_{side}"])
+    if price is not None and price <= 0:
+        price = None
+    observed_at = book["observed_at"]
+    levels = book[f"{side}s"]
+    quantity = sum(
+        (Decimal(str(level["quantity"])) for level in levels if Decimal(str(level["price"])) == price),
+        start=Decimal(0),
+    )
+    return {
+        "price": price,
+        "quantity": quantity or None,
+        "observed_at": observed_at,
+        "age_seconds": (as_of - participant_utc(observed_at)).total_seconds(),
+    }
+
+
+def build_equipment_pricing(
+    store: MarketStore,
+    context: ReportContext,
+    *,
+    equipment_details: Iterable[dict] | None = None,
+) -> dict:
+    """Prepare equipment prices and the completed sales behind them."""
+    from .display_assets import bundled_equipment_display, bundled_item_display
+
+    catalog = bundled_equipment_display(include_images=False)
+    weapons = {
+        code: item for code, item in bundled_item_display(include_images=False).items()
+        if item.get("item_type") == "weapon"
+    }
+    catalog.update(weapons)
+    slots = {
+        "helmet": "Helmets", "chest": "Chest armor", "gloves": "Gloves",
+        "pants": "Trousers", "boots": "Boots", "weapon": "Weapons",
+    }
+    rarities = []
+    for item_code, metadata in catalog.items():
+        slot = "weapon" if item_code in weapons else item_code.rstrip("0123456789")
+        rarity = metadata["rarity"]
+        recovered, craft_scraps, craft_steel = _EQUIPMENT_PRICING_RECIPES[rarity]
+        rarities.append({
+            "item_code": item_code, "rarity": rarity, "tier": metadata["tier"],
+            "slot": slots[slot],
+            "scraps_recovered": recovered,
+            "random_craft_scraps": craft_scraps,
+            "random_craft_steel": craft_steel,
+        })
+    slot_order = {label: index for index, label in enumerate(slots.values())}
+    rarities.sort(key=lambda item: (slot_order[item["slot"]], item["tier"], item["item_code"]))
+    rarity_by_code = {item["item_code"]: item["rarity"] for item in rarities}
+    window_end = context.window_end_exclusive
+    as_of = context.analysis_as_of
+    scraps = store.latest_order_book_with_levels("scraps", end=window_end) if window_end is not None else None
+    steel = store.latest_order_book_with_levels("steel", end=window_end) if window_end is not None else None
+    quotes = {
+        "scraps_bid": _equipment_material_quote(scraps, "bid", as_of),
+        "scraps_ask": _equipment_material_quote(scraps, "ask", as_of),
+        "steel_ask": _equipment_material_quote(steel, "ask", as_of),
+    }
+
+    if equipment_details is None:
+        equipment_details = iter_equipment_sale_details(store, context=context)
+    sales = []
+    for sale in equipment_details:
+        equipment = sale["equipment"] or {}
+        item_code = equipment.get("equipment_code") or sale["item_code"]
+        if item_code not in rarity_by_code:
+            continue
+        state = _equipment_decimal(equipment.get("state"))
+        max_state = _equipment_decimal(equipment.get("max_state"))
+        if state is None or state <= 0 or state != max_state:
+            continue
+        stats = {code: _equipment_decimal(value) for code, value in (equipment.get("stats") or {}).items()}
+        price = _equipment_decimal(sale["money"])
+        if not stats or None in stats.values() or price is None or price <= 0:
+            continue
+        sales.append({
+            "id": sale["id"], "created_at": sale["created_at"], "item_code": item_code,
+            "rarity": rarity_by_code[item_code], "stats": stats, "state": state,
+            "max_state": max_state, "price": price,
+        })
+    return {
+        "window_start": context.window_start(),
+        "window_end": as_of,
+        "window_end_exclusive": window_end,
+        "rarities": rarities,
+        "quotes": quotes,
+        "rows": calculate_equipment_pricing(sales, rarities, quotes),
+        "sales": sales,
+    }

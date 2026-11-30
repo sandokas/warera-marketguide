@@ -262,6 +262,15 @@ warera-marketguide \
 
 When no input option is supplied, the CLI uses the default market database if it exists; otherwise it uses `data/sample_market.csv`. Prefer `--from-db` or an explicit CSV path in scripts so the input is clear.
 
+Add `--equipment-pricing` to `--from-db` or `--live` to include the optional
+equipment pricing report. It covers helmets, chest armor, gloves, trousers,
+boots, and weapons. It shows seven-day completed-sale medians by exact stat roll,
+the dismantling value and random fabrication cost for each rarity, the gain from
+dismantling instead of selling, and the sale price minus random fabrication cost.
+The benchmarks use stored scraps and steel order-book quotes. The report includes
+a CSV of the sales behind the tables. See the
+[equipment pricing plan](docs/equipment-pricing-plan.md) for recipes.
+
 DB-backed reports freeze one UTC context after sync and any requested identity
 enrichment. `data_as_of` (C) is the newest retained source timestamp across all
 completed transactions, price observations and order-book observations, including

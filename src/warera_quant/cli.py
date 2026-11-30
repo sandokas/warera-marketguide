@@ -20,6 +20,7 @@ from .config import ConfigError, load_config
 from .csv_loader import load_market_csv
 from .json_loader import market_json_to_dataframe
 from .market_data import (
+    build_equipment_pricing,
     build_we24_market_index,
     is_report_market_item,
     load_action_cost_results,
@@ -310,6 +311,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--forecast-backtest-start", type=_parse_backtest_start,
                         help="Earliest prediction date within the rolling 30-day backtest (UTC)")
     parser.add_argument("--as-of", type=_parse_as_of, help="Reproducible report boundary (ISO timestamp with timezone)")
+    parser.add_argument("--equipment-pricing", action="store_true",
+                        help="Add equipment sale prices and material benchmarks to a database-backed report")
     parser.add_argument("--refresh-identities", action="store_true", help="Refresh displayed profiles/assets; with --from-db, also generate the report")
     parser.add_argument("--identity-limit", type=int, default=100, help="Maximum profile attempts (0-100)")
     parser.add_argument("--asset-limit", type=int, default=100, help="Maximum image attempts (0-100)")
@@ -323,6 +326,12 @@ def main(*, report_context: ReportContext | None = None) -> None:
     args = parser.parse_args()
     if args.forecast_backtest_start is not None and not (args.from_db or args.live):
         parser.error("--forecast-backtest-start requires --from-db or --live")
+    if args.equipment_pricing and (
+        not (args.from_db or args.live)
+        or any((args.sync, args.housekeeping, args.api_endpoint, args.migrate_db,
+                args.market_sync_status, args.player_summary, args.mu_summary, args.country_summary))
+    ):
+        parser.error("--equipment-pricing requires a report generated with --from-db or --live")
     report_as_of = args.as_of
 
     summary_args = [(args.player_summary, "user"), (args.mu_summary, "mu"), (args.country_summary, "country")]
@@ -518,6 +527,7 @@ class ReportPreparation:
     equipment_details: object = None
     context: ReportContext | None = None
     output_dir: Path | None = None
+    equipment_pricing: dict | None = None
 
 
 def prepare_db_report(store, args, assumptions, *, as_of: datetime | None = None, context: ReportContext | None = None) -> ReportPreparation:
@@ -551,8 +561,13 @@ def prepare_db_report(store, args, assumptions, *, as_of: datetime | None = None
         context=context, verbose=args.verbose, progress=preparation)
     equipment = preparation.call("Equipment sale details",
         lambda: list(iter_equipment_sale_details(store, context=context, progress=preparation)))
+    equipment_pricing = None
+    if getattr(args, "equipment_pricing", False):
+        equipment_pricing = preparation.call("Equipment pricing", build_equipment_pricing,
+            store, context, equipment_details=equipment)
     preparation.summary()
-    return ReportPreparation(pd.DataFrame(rows), as_of, metadata, we24, costs, participants, equipment, context)
+    return ReportPreparation(pd.DataFrame(rows), as_of, metadata, we24, costs, participants,
+        equipment, context, equipment_pricing=equipment_pricing)
 
 
 def run_db_report_workflow(args, assumptions, *, as_of: datetime | None = None, context: ReportContext | None = None) -> ReportPreparation:
@@ -758,6 +773,7 @@ def generate_report(args, assumptions, prepared: ReportPreparation) -> None:
         action_cost_results=action_cost_results,
         participant_report=participant_report,
         equipment_details=equipment_details,
+        equipment_pricing=prepared.equipment_pricing,
         as_of=report_as_of,
         context=prepared.context,
         verbose=args.verbose,

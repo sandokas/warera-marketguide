@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from functools import cmp_to_key
+from statistics import median
 from typing import Any, Mapping, Optional, Sequence
 
 import pandas as pd
@@ -2057,6 +2058,56 @@ def calculate_short_term_guidance(
         'short_term_reference_return_pct': guidance.net_to_fair_pct if entry_ready else None,
         'short_term_ranking_rule': 'Fresh full-size entry, then fresh full-size holder exit, then item name; no reference-gap ranking.',
     }
+
+
+def calculate_equipment_pricing(
+    sales: Sequence[dict],
+    rarities: Sequence[dict],
+    quotes: Mapping[str, dict],
+) -> list[dict]:
+    """Price each exact stat combination against the recipe for its rarity."""
+    prices_by_code: dict[str, dict[tuple[tuple[str, Decimal], ...], list[Decimal]]] = defaultdict(lambda: defaultdict(list))
+    for sale in sales:
+        stat_roll = tuple(sorted(sale["stats"].items()))
+        prices_by_code[sale["item_code"]][stat_roll].append(sale["price"])
+
+    scraps_bid = quotes["scraps_bid"]
+    scraps_ask = quotes["scraps_ask"]
+    steel_ask = quotes["steel_ask"]
+    rows = []
+    for item in rarities:
+        recovered = item["scraps_recovered"]
+        craft_scraps = item["random_craft_scraps"]
+        craft_steel = item["random_craft_steel"]
+        dismantle_value = None
+        random_fabrication_cost = None
+        dismantle_reference_only = False
+        fabrication_reference_only = False
+        if scraps_bid["price"] is not None:
+            dismantle_value = recovered * scraps_bid["price"]
+            dismantle_reference_only = recovered > (scraps_bid["quantity"] or 0)
+        if scraps_ask["price"] is not None and steel_ask["price"] is not None:
+            random_fabrication_cost = craft_scraps * scraps_ask["price"] + craft_steel * steel_ask["price"]
+            fabrication_reference_only = (
+                craft_scraps > (scraps_ask["quantity"] or 0)
+                or craft_steel > (steel_ask["quantity"] or 0)
+            )
+
+        for stat_roll, prices in sorted(prices_by_code.get(item["item_code"], {}).items()):
+            median_sale = median(prices)
+            rows.append({
+                **item,
+                "stats": dict(stat_roll),
+                "sales": len(prices),
+                "median_sale": median_sale,
+                "dismantle_value": dismantle_value,
+                "random_fabrication_cost": random_fabrication_cost,
+                "dismantle_gain": dismantle_value - median_sale if dismantle_value is not None else None,
+                "vs_random_fabrication": median_sale - random_fabrication_cost if random_fabrication_cost is not None else None,
+                "dismantle_reference_only": dismantle_reference_only,
+                "fabrication_reference_only": fabrication_reference_only,
+            })
+    return rows
 
 
 # Participant accounting is deliberately independent of API and persistence.

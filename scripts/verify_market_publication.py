@@ -55,7 +55,13 @@ with MarketStore(meta['database']) as store:
     assert all(r['item_code'] in commodity_codes for r in trends)
     card_codes = {unescape(code) for code in re.findall(r'data-item-code="([^"]+)"', html)}
     assert card_codes == {r['item_code'] for r in trends}
-    assert all(a['kind'] == 'data' for a in assets if 'equipment' in a['path'])
+    equipment_tables = [a for a in tables if a.get('table_id', '').startswith('equipment-pricing-')]
+    equipment_data = {a['path'] for a in assets if a['kind'] == 'data'}
+    assert {'equipment_sales_7d.csv', 'equipment_sale_stats_7d.csv'} <= equipment_data
+    assert bool(equipment_tables) == ('equipment_pricing_sales_7d.csv' in equipment_data)
+    if equipment_tables:
+        audit_ids = {row['id'] for row in rows('equipment_pricing_sales_7d.csv')}
+        assert audit_ids <= {row['id'] for row in sales}
     for name in ('participant_rankings_7d.csv','participant_trade_breakdown_7d.csv','equipment_sales_7d.csv'):
         assert all(datetime.fromisoformat(r['as_of']) == as_of for r in rows(name))
     fields = ('source_buy_value','source_sell_value','matched_source_sale_value',
